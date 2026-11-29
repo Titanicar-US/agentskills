@@ -410,8 +410,8 @@ class KeyInputsTest(GateCase):
     def test_git_version_is_in_the_key(self):
         real = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
         keys = []
-        for ver in ("git version 1.0.0", "git version 2.0.0"):
-            bindir = self.repo.root.parent / (self.repo.root.name + "-git" + ver[-1])
+        for n, ver in enumerate(("git version 1.0.0", "git version 2.0.0")):
+            bindir = self.repo.root.parent / f"{self.repo.root.name}-git{n}"
             bindir.mkdir()
             self.addCleanup(lambda d=bindir: __import__("shutil").rmtree(d, ignore_errors=True))
             _fake_tool(bindir, "git", ver, real)
@@ -451,7 +451,8 @@ class KeyInputsTest(GateCase):
         self.first_pass()
         git(self.repo.root, "update-index", "--skip-worktree", "tools/a/code.py")
         self.assert_miss()
-        git(self.repo.root, "update-index", "--no-skip-worktree", "--assume-unchanged", "tools/a/code.py")
+        git(self.repo.root, "update-index", "--no-skip-worktree", "tools/a/code.py")
+        git(self.repo.root, "update-index", "--assume-unchanged", "tools/a/code.py")
         self.assert_miss()
         git(self.repo.root, "update-index", "--no-assume-unchanged", "tools/a/code.py")
         self.assert_hit()
