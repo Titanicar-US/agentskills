@@ -42,8 +42,10 @@ jobs:
         with:
           persist-credentials: false
       # Same key as the local root gate (scripts/make/gate.py): committed tree
-      # of tools/decide, its workflow and the root toolchain, plus Python and
-      # epoch. Exact-key restore only, so a miss always runs the suite.
+      # of tools/decide, its workflow and the root toolchain, plus tool versions,
+      # an environment allowlist and the epoch (scripts/make/README.md). Exact-key
+      # restore only, so a miss runs the suite. On main the gate runs in full mode
+      # and ignores the restored marker.
       - id: pass-key
         run: echo "key=$(python3 scripts/make/gate.py key --unit tools/decide)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
