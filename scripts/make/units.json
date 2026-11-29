@@ -1,0 +1,48 @@
+{
+  "toolchain": ["Makefile", "scripts/make"],
+  "units": [
+    {
+      "name": "root-make",
+      "paths": ["tests/make", ".github/workflows/make.yml", ".github/workflows/decide.yml"],
+      "command": ["{python}", "-m", "unittest", "discover", "-s", "tests/make", "-q"],
+      "quality_gates_is_check": true
+    },
+    {
+      "name": "tools/decide",
+      "make_dir": "tools/decide",
+      "paths": ["tools/decide", ".github/workflows/decide.yml"],
+      "quality_gates_is_check": true
+    },
+    {
+      "name": "tools/turn-cost-ledger",
+      "make_dir": "tools/turn-cost-ledger",
+      "paths": ["tools/turn-cost-ledger", "skills/feature-status-matrix/fsm_ledger", ".github/workflows/turn-cost-ledger.yml"],
+      "quality_gates_is_check": true
+    },
+    {
+      "name": "tools/codex-grok-bridge",
+      "make_dir": "tools/codex-grok-bridge",
+      "paths": ["tools/codex-grok-bridge", ".github/workflows/codex-grok-bridge.yml"],
+      "quality_gates_is_check": true
+    },
+    {
+      "name": "tools/codex-turn-events",
+      "make_dir": "tools/codex-turn-events",
+      "paths": ["tools/codex-turn-events", ".github/workflows/codex-turn-events.yml"],
+      "quality_gates_is_check": true
+    },
+    {
+      "name": "tools/flux-age-keychain",
+      "make_dir": "tools/flux-age-keychain",
+      "paths": ["tools/flux-age-keychain", ".github/workflows/flux-age-keychain.yml"],
+      "quality_gates_is_check": false,
+      "requires": ["swift"]
+    },
+    {
+      "name": "skills/feature-status-matrix",
+      "make_dir": "skills/feature-status-matrix",
+      "paths": ["skills/feature-status-matrix"],
+      "quality_gates_is_check": true
+    }
+  ]
+}

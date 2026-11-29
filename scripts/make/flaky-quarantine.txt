@@ -1,0 +1,4 @@
+# Flaky or environment-dependent tests: report-only.
+# The root gate prints each entry and still runs the unit; nothing is skipped.
+# Format: <registered unit> <test id> <reason>
+skills/feature-status-matrix test_fsm_ledger.AttributeTest.test_configured_root_resolves_agent_brain fails unless a maintainer-specific checkout path exists (pre-existing on main)
