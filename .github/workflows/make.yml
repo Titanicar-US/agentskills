@@ -1,0 +1,33 @@
+name: make
+on:
+  pull_request:
+    paths:
+      - "Makefile"
+      - "scripts/make/**"
+      - "tests/make/**"
+      - ".github/workflows/make.yml"
+      - ".github/workflows/decide.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Makefile"
+      - "scripts/make/**"
+      - "tests/make/**"
+      - ".github/workflows/make.yml"
+      - ".github/workflows/decide.yml"
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  root-gate-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      # Only the root gate's own tests; each tool keeps its own workflow.
+      - name: root gate tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests/make -q
