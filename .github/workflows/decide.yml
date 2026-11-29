@@ -6,8 +6,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: decide-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -37,12 +37,18 @@ jobs:
     if: needs.changes.outputs.decide == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: tools/decide
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: make quality-gates
-        run: make quality-gates
+      # Same key as the local root gate (scripts/make/gate.py): committed tree
+      # of tools/decide, its workflow and the root toolchain, plus Python and
+      # epoch. Exact-key restore only, so a miss always runs the suite.
+      - id: pass-key
+        run: echo "key=$(python3 scripts/make/gate.py key --unit tools/decide)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/pass/tools__decide
+          key: pass-tools__decide-${{ steps.pass-key.outputs.key }}
+      - name: make quality-gates (skipped on a pass-cache hit)
+        run: python3 scripts/make/gate.py run --target quality-gates --unit tools/decide
