@@ -72,3 +72,43 @@ Feature: Never-test-twice root gate
     Given lists of changed paths
     When the decide path filter evaluates them
     Then only decide tool or decide workflow changes select the decide job
+
+  Scenario: The pass-cache key covers the environment and tool versions
+    Given a unit that passed on a clean tree
+    When TZ, LANG, a PYTHON variable, or the git or make version changes
+    Then the old pass is a miss and the gate runs
+
+  Scenario: Hidden index bits count as a dirty tree
+    Given a unit that passed on a clean tree
+    When a file under it is marked skip-worktree or assume-unchanged and edited
+    Then the gate runs and records no marker
+
+  Scenario: Full mode ignores stored markers
+    Given a stored pass marker for a unit
+    When main, a release branch, or MAKE_FULL runs the gate
+    Then the unit runs and the marker is not read
+
+  Scenario: A quarantined failing unit still fails and records nothing
+    Given a quarantine entry for a unit whose gate fails
+    When the root check gate runs twice
+    Then it exits non-zero both times and writes no marker
+
+  Scenario: Workflows are read-only and secret-free
+    Given the decide and make workflow files
+    When their permissions and triggers are read
+    Then permissions are contents read, with no pull_request_target and no secrets
+
+  Scenario: A symlinked marker directory is not a hit
+    Given a stored marker whose parent directory is a symlink outside the cache
+    When the root check gate runs
+    Then the unit runs
+
+  Scenario: MAKE_FULL accepts the usual truthy values
+    Given MAKE_FULL set to true, yes, on, or 1
+    When the root check gate runs on a feature branch
+    Then every registered unit is selected
+
+  Scenario: The environment allowlist is documented
+    Given the key's environment allowlist
+    When scripts/make/README.md is read
+    Then every allowlisted name and the excluded knobs are listed

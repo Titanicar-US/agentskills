@@ -61,6 +61,26 @@ class ConcurrencyTest(unittest.TestCase):
         self.assertNotIn("restore-keys", text)
 
 
+class HardeningTest(unittest.TestCase):
+    """S3: both workflows are read-only, fork-safe and secret-free."""
+
+    def test_permissions_are_contents_read_only(self):
+        """Scenario: Workflows are read-only and secret-free"""
+        for path in (WORKFLOW, MAKE_WORKFLOW):
+            with self.subTest(path=path.name):
+                perms = [ln.strip() for ln in block(path.read_text(), "permissions").splitlines()[1:] if ln.strip()]
+                self.assertEqual(perms, ["contents: read"])
+                self.assertNotRegex(path.read_text(), r"(?m)^\s+permissions:")
+
+    def test_no_pull_request_target_and_no_secrets(self):
+        for path in (WORKFLOW, MAKE_WORKFLOW):
+            with self.subTest(path=path.name):
+                text = path.read_text()
+                self.assertNotIn("pull_request_target", block(text, "on"))
+                self.assertNotRegex(text, r"(?i)secrets")
+                self.assertNotIn("GITHUB_TOKEN", text)
+
+
 class PathFilterTest(unittest.TestCase):
     def regex(self):
         m = re.search(r"grep -Eq '([^']+)'", WORKFLOW.read_text())

@@ -331,6 +331,231 @@ class QuarantineTest(GateCase):
         self.assertIn("flaky-quarantine.txt", r.stderr)
 
 
+def _fake_tool(directory, name, version_line, real=None):
+    """A wrapper that prints version_line for --version and otherwise runs the real tool."""
+    path = Path(directory) / name
+    delegate = f'exec "{real}" "$@"' if real else "exit 0"
+    path.write_text(f'#!/bin/sh\nif [ "$1" = "--version" ]; then echo "{version_line}"; exit 0; fi\n{delegate}\n')
+    path.chmod(0o755)
+    return path
+
+
+class KeyInputsTest(GateCase):
+    """M2: the key covers environment and tool versions; hidden index bits are dirty."""
+
+    def first_pass(self, env=None):
+        r = self.repo.gate(extra_env=env, args=("--unit", "tools/a"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.repo.ran(), ["a"])
+
+    def assert_miss(self, env=None):
+        r = self.repo.gate(extra_env=env, args=("--unit", "tools/a"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.repo.ran(), ["a"], r.stdout)
+        self.assertNotIn("pass-cache hit", r.stdout)
+
+    def assert_hit(self, env=None):
+        r = self.repo.gate(extra_env=env, args=("--unit", "tools/a"))
+        self.assertEqual(self.repo.ran(), [], r.stdout)
+        self.assertIn("pass-cache hit", r.stdout)
+
+    def test_different_tz_misses(self):
+        """Scenario: The pass-cache key covers the environment and tool versions"""
+        self.first_pass(env={"TZ": "UTC"})
+        self.assert_hit(env={"TZ": "UTC"})
+        self.assert_miss(env={"TZ": "Pacific/Auckland"})
+
+    def test_lang_lc_all_and_python_vars_miss(self):
+        for var, a, b in (("LANG", "C", "C.UTF-8"), ("LC_ALL", "C", "C.UTF-8"),
+                          ("PYTHONHASHSEED", "1", "2"), ("PYTHONUTF8", "0", "1")):
+            with self.subTest(var=var):
+                repo = StubRepo()
+                try:
+                    r = repo.gate(extra_env={var: a}, args=("--unit", "tools/a"))
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    r = repo.gate(extra_env={var: a}, args=("--unit", "tools/a"))
+                    self.assertIn("pass-cache hit", r.stdout)
+                    r = repo.gate(extra_env={var: b}, args=("--unit", "tools/a"))
+                    self.assertNotIn("pass-cache hit", r.stdout)
+                    self.assertEqual(repo.ran(), ["a"])
+                finally:
+                    repo.cleanup()
+
+    def test_dont_write_bytecode_is_not_an_input(self):
+        self.first_pass()
+        self.assert_hit(env={"PYTHONDONTWRITEBYTECODE": "1"})
+
+    def key(self, env=None):
+        full = {k: v for k, v in os.environ.items() if not k.startswith("MAKE")}
+        full.update(env or {})
+        return subprocess.run(
+            [sys.executable, "scripts/make/gate.py", "key", "--unit", "tools/a"],
+            cwd=self.repo.root, env=full, capture_output=True, text=True,
+        )
+
+    def test_make_version_is_in_the_key(self):
+        bindir = self.repo.root.parent / (self.repo.root.name + "-bin")
+        bindir.mkdir()
+        self.addCleanup(lambda: __import__("shutil").rmtree(bindir, ignore_errors=True))
+        real = subprocess.run(["sh", "-c", "command -v make"], capture_output=True, text=True).stdout.strip()
+        one = _fake_tool(bindir, "make1", "GNU Make 1.0", real)
+        two = _fake_tool(bindir, "make2", "GNU Make 2.0", real)
+        a = self.key({"MAKE": str(one)})
+        b = self.key({"MAKE": str(two)})
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertEqual(b.returncode, 0, b.stderr)
+        self.assertNotEqual(a.stdout, b.stdout)
+        self.assertEqual(a.stdout, self.key({"MAKE": str(one)}).stdout)
+
+    def test_git_version_is_in_the_key(self):
+        real = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True).stdout.strip()
+        keys = []
+        for ver in ("git version 1.0.0", "git version 2.0.0"):
+            bindir = self.repo.root.parent / (self.repo.root.name + "-git" + ver[-1])
+            bindir.mkdir()
+            self.addCleanup(lambda d=bindir: __import__("shutil").rmtree(d, ignore_errors=True))
+            _fake_tool(bindir, "git", ver, real)
+            out = self.key({"PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"})
+            self.assertEqual(out.returncode, 0, out.stderr)
+            keys.append(out.stdout)
+        self.assertNotEqual(keys[0], keys[1])
+
+    def test_unreadable_make_version_fails_closed(self):
+        self.first_pass()
+        bad = self.repo.root / "badmake"
+        bad.write_text("#!/bin/sh\nexit 3\n")
+        bad.chmod(0o755)
+        r = self.repo.gate(extra_env={"MAKE": str(bad)}, args=("--unit", "tools/a"))
+        self.assertIn("pass-cache bypass: tools/a", r.stdout)
+        self.assertNotIn("pass-cache hit", r.stdout)
+
+    def test_skip_worktree_edit_misses(self):
+        """Scenario: Hidden index bits count as a dirty tree"""
+        self.first_pass()
+        git(self.repo.root, "update-index", "--skip-worktree", "tools/a/code.py")
+        self.touch("tools/a/code.py", "# hidden edit\n")
+        r = self.repo.gate(args=("--unit", "tools/a"))
+        self.assertEqual(self.repo.ran(), ["a"], r.stdout)
+        self.assertIn("pass-cache bypass: tools/a (dirty tree: tools/a/code.py", r.stdout)
+        self.assertNotIn("pass-cache hit", r.stdout)
+
+    def test_assume_unchanged_edit_misses(self):
+        self.first_pass()
+        git(self.repo.root, "update-index", "--assume-unchanged", "tools/a/code.py")
+        self.touch("tools/a/code.py", "# hidden edit\n")
+        r = self.repo.gate(args=("--unit", "tools/a"))
+        self.assertEqual(self.repo.ran(), ["a"], r.stdout)
+        self.assertIn("pass-cache bypass: tools/a (dirty tree: tools/a/code.py", r.stdout)
+
+    def test_hidden_bits_without_an_edit_still_fail_closed(self):
+        self.first_pass()
+        git(self.repo.root, "update-index", "--skip-worktree", "tools/a/code.py")
+        self.assert_miss()
+        git(self.repo.root, "update-index", "--no-skip-worktree", "--assume-unchanged", "tools/a/code.py")
+        self.assert_miss()
+        git(self.repo.root, "update-index", "--no-assume-unchanged", "tools/a/code.py")
+        self.assert_hit()
+
+    def test_hidden_toolchain_edit_misses(self):
+        self.first_pass()
+        git(self.repo.root, "update-index", "--assume-unchanged", "Makefile")
+        self.touch("Makefile", "# hidden root edit\n")
+        self.assert_miss()
+
+    def test_key_command_refuses_hidden_edit(self):
+        git(self.repo.root, "update-index", "--skip-worktree", "tools/a/code.py")
+        self.touch("tools/a/code.py", "# hidden edit\n")
+        self.assertNotEqual(self.key().returncode, 0)
+
+
+class FullModeCacheTest(GateCase):
+    """S1: full mode never reads per-unit markers."""
+
+    def test_full_mode_ignores_stored_markers(self):
+        """Scenario: Full mode ignores stored markers"""
+        r = self.repo.gate(args=("--unit", "tools/a"))
+        self.assertEqual(self.repo.ran(), ["a"])
+        cases = [
+            {"MAKE_BRANCH": "main"},
+            {"MAKE_BRANCH": "release/0.1.0"},
+            {"GITHUB_REF_NAME": "main"},
+            {"MAKE_FULL": "1"},
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                r = self.repo.gate(extra_env=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(self.repo.ran(), ["a", "b"], r.stdout)
+                self.assertNotIn("pass-cache hit", r.stdout)
+                self.assertIn("pass-cache ignored: full mode", r.stdout)
+
+    def test_explicit_unit_in_full_lane_ignores_markers(self):
+        self.repo.gate(args=("--unit", "tools/a"))
+        r = self.repo.gate(extra_env={"MAKE_BRANCH": "main"}, args=("--unit", "tools/a"))
+        self.assertEqual(self.repo.ran(), ["a"], r.stdout)
+        self.assertNotIn("pass-cache hit", r.stdout)
+
+    def test_full_mode_still_records_a_marker_for_later_affected_runs(self):
+        self.repo.gate(extra_env={"MAKE_FULL": "1"})
+        r = self.repo.gate(args=("--unit", "tools/a"))
+        self.assertEqual(self.repo.ran(), [], r.stdout)
+        self.assertIn("pass-cache hit: tools/a", r.stdout)
+
+    def test_make_full_accepts_truthy_values(self):
+        """Scenario: MAKE_FULL accepts the usual truthy values"""
+        for value in ("1", "true", "TRUE", "yes", "on"):
+            with self.subTest(value=value):
+                r = self.repo.gate(extra_env={"MAKE_FULL": value, "MAKE_NO_CACHE": "1"})
+                self.assertEqual(self.repo.ran(), ["a", "b"], r.stdout)
+        r = self.repo.gate(extra_env={"MAKE_FULL": "0"})
+        self.assertEqual(self.repo.ran(), [], r.stdout)
+
+    def test_symlinked_marker_directory_is_not_a_hit(self):
+        """Scenario: A symlinked marker directory is not a hit"""
+        self.repo.gate(args=("--unit", "tools/a"))
+        unit_dir = self.repo.root / ".cache" / "pass" / "tools__a"
+        outside = self.repo.root.parent / (self.repo.root.name + "-outside")
+        unit_dir.rename(outside)
+        self.addCleanup(lambda: __import__("shutil").rmtree(outside, ignore_errors=True))
+        unit_dir.symlink_to(outside, target_is_directory=True)
+        r = self.repo.gate(args=("--unit", "tools/a"))
+        self.assertEqual(self.repo.ran(), ["a"], r.stdout)
+        self.assertNotIn("pass-cache hit", r.stdout)
+
+
+class QuarantineFailureTest(GateCase):
+    """S3: a quarantined unit that fails still fails and records no marker."""
+
+    def test_quarantined_failing_unit_writes_no_marker(self):
+        """Scenario: A quarantined failing unit still fails and records nothing"""
+        (self.repo.root / "scripts" / "make" / "flaky-quarantine.txt").write_text(
+            "tools/a tests.test_x.T.test_y flaky on slow disks\n"
+        )
+        self.touch("tools/a/fail", "")
+        self.repo.commit()
+        for _ in range(2):
+            r = self.repo.gate(args=("--unit", "tools/a"))
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertEqual(self.repo.ran(), ["a"])
+            self.assertIn("quarantine (report-only): tools/a", r.stdout)
+            self.assertIn("FAILED: tools/a", r.stdout)
+            self.assertEqual(list((self.repo.root / ".cache" / "pass").rglob("check")), [])
+
+
+class DocsTest(unittest.TestCase):
+    def test_env_allowlist_is_documented(self):
+        """Scenario: The environment allowlist is documented"""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gate_under_test", REPO / "scripts" / "make" / "gate.py")
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        readme = (REPO / "scripts" / "make" / "README.md").read_text()
+        for name in (*gate.ENV_NAMES, *(p + "*" for p in gate.ENV_PREFIXES), *gate.ENV_EXCLUDED):
+            self.assertIn(name, readme)
+        for must in ("TZ", "LANG", "LC_ALL", "PYTHON"):
+            self.assertTrue(any(must in n for n in (*gate.ENV_NAMES, *gate.ENV_PREFIXES)), must)
+
+
 class RealRegistryTest(unittest.TestCase):
     """The checked-in registry and Makefile wire the real tools."""
 
