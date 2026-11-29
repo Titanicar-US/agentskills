@@ -10,12 +10,16 @@ fixed command) only when needed:
   ``MAKE_FULL=1`` select every unit. An unresolvable base selects every unit.
 * Pass cache: after a unit passes on a clean tree, a marker is written under
   ``.cache/pass/<unit>/<key>/<target>``. The key hashes the committed git tree
-  of the unit's paths and the toolchain, the Python minor version and
-  ``PASS_CACHE_EPOCH``. The next run with the same key prints
-  ``pass-cache hit`` and skips the unit.
+  of the unit's paths and the toolchain, the Python, git and make versions, an
+  environment allowlist (see ENV_NAMES, ENV_PREFIXES, scripts/make/README.md)
+  and ``PASS_CACHE_EPOCH``. The next run with the same key prints
+  ``pass-cache hit`` and skips the unit. Full mode (``main``, ``release/*``,
+  ``MAKE_FULL``) never reads markers.
 * Fail closed: a dirty unit (uncommitted or untracked files under its paths
-  or the toolchain), a missing, corrupt or unreadable marker, an unknown key,
-  or any git error means the unit's gate runs. A dirty run writes no marker.
+  or the toolchain, or any index entry marked skip-worktree or
+  assume-unchanged), a missing, corrupt, unreadable or symlinked marker, an
+  unknown key, or any git or make version error means the unit's gate runs.
+  A dirty run writes no marker.
 
 Standard library only. See tests/make/ for the behaviour contract.
 """
@@ -26,6 +30,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -33,6 +38,18 @@ from pathlib import Path
 
 PASS_CACHE_EPOCH = "1"
 TARGETS = ("check", "quality-gates")
+TRUTHY = {"1", "true", "yes", "on"}
+
+# Environment hashed into the pass-cache key. Names and values of every set
+# variable that matches are included, so a different TZ or locale is a miss.
+ENV_NAMES = ("TZ", "LANG", "LANGUAGE", "LC_ALL", "CI", "MAKEFLAGS", "MAKE")
+ENV_PREFIXES = ("LC_", "PYTHON")
+# Matched by the prefixes above but not hashed: it cannot change a result, and
+# the root Makefile sets it, so hashing it would split make from direct runs.
+ENV_EXCLUDED = ("PYTHONDONTWRITEBYTECODE",)
+# MAKE_FULL, MAKE_BASE, MAKE_BRANCH, MAKE_SKIP and MAKE_NO_CACHE choose which
+# units run or whether the cache is read; they never change a unit's result,
+# so they are not hashed. PASS_CACHE_EPOCH is hashed separately.
 
 
 class GateError(Exception):
@@ -108,8 +125,19 @@ def changed_paths(root: Path, base: str) -> list[str] | None:
 
 
 def dirty_paths(root: Path, paths: list[str]) -> list[str]:
+    """Modified, untracked, or hidden-from-status paths under `paths`.
+
+    ``git status`` cannot see an edit to a skip-worktree or assume-unchanged
+    entry, so any such entry (``git ls-files -v`` tag other than ``H``) counts
+    as dirty even when its file is unchanged.
+    """
     out = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", *paths)
-    return [entry[3:] for entry in out.split("\0") if len(entry) > 3]
+    dirty = [entry[3:] for entry in out.split("\0") if len(entry) > 3]
+    flags = git(root, "ls-files", "-v", "-z", "--", *paths)
+    for entry in flags.split("\0"):
+        if len(entry) > 2 and entry[0] != "H":
+            dirty.append(entry[2:])
+    return dirty
 
 
 def tree_ids(root: Path, paths: list[str]) -> dict[str, str]:
@@ -123,12 +151,35 @@ def tree_ids(root: Path, paths: list[str]) -> dict[str, str]:
     return {p: ids.get(p.rstrip("/"), "absent") for p in paths}
 
 
+def tool_version(argv: list[str], what: str) -> str:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GateError(f"{what} version unavailable: {exc}") from exc
+    first = (r.stdout.splitlines() or [""])[0].strip()
+    if r.returncode != 0 or not first:
+        raise GateError(f"{what} version unavailable (exit {r.returncode})")
+    return first
+
+
+def env_inputs() -> list[str]:
+    names = {
+        n for n in os.environ
+        if n not in ENV_EXCLUDED and (n in ENV_NAMES or n.startswith(ENV_PREFIXES))
+    }
+    return [f"env:{n}={os.environ[n]}" for n in sorted(names)]
+
+
 def unit_key(root: Path, unit: dict, toolchain: list[str]) -> str:
     inputs = sorted(set(unit["paths"]) | set(toolchain))
     ids = tree_ids(root, inputs)
     h = hashlib.sha256()
     h.update(f"epoch={os.environ.get('PASS_CACHE_EPOCH', PASS_CACHE_EPOCH)}\n".encode())
-    h.update(f"python={sys.version_info[0]}.{sys.version_info[1]}\n".encode())
+    h.update(f"python={platform.python_implementation()} {platform.python_version()}\n".encode())
+    h.update(f"git={tool_version(['git', '--version'], 'git')}\n".encode())
+    h.update(f"make={tool_version([os.environ.get('MAKE', 'make'), '--version'], 'make')}\n".encode())
+    for line in env_inputs():
+        h.update((line + "\n").encode())
     h.update(f"unit={unit['name']}\n".encode())
     for p in inputs:
         h.update(f"{p}={ids[p]}\n".encode())
@@ -139,10 +190,15 @@ def marker(root: Path, unit: dict, key: str, target: str) -> Path:
     return root / ".cache" / "pass" / unit["name"].replace("/", "__") / key / target
 
 
-def marker_ok(path: Path, key: str) -> bool:
+def marker_ok(root: Path, path: Path, key: str) -> bool:
+    """True only for a regular marker file inside .cache/pass whose contents are the key."""
     try:
-        return path.read_text(encoding="utf-8").strip() == key
-    except (OSError, UnicodeDecodeError):
+        base = (root / ".cache" / "pass").resolve()
+        real = path.resolve(strict=True)
+        if base not in real.parents or not real.is_file():
+            return False
+        return real.read_text(encoding="utf-8").strip() == key
+    except (OSError, UnicodeDecodeError, RuntimeError):
         return False
 
 
@@ -170,6 +226,12 @@ def command(unit: dict, target: str) -> list[str]:
     return [sys.executable if c == "{python}" else c for c in unit["command"]]
 
 
+def full_lane(root: Path) -> bool:
+    branch = current_branch(root)
+    return (os.environ.get("MAKE_FULL", "").strip().lower() in TRUTHY
+            or branch == "main" or branch.startswith("release/"))
+
+
 def select(root: Path, reg: dict, explicit: list[str]) -> tuple[list[dict], str]:
     units = reg["units"]
     by_name = {u["name"]: u for u in units}
@@ -178,9 +240,8 @@ def select(root: Path, reg: dict, explicit: list[str]) -> tuple[list[dict], str]
         if missing:
             raise GateError(f"unknown unit: {', '.join(missing)}")
         return [by_name[n] for n in explicit], "explicit"
-    branch = current_branch(root)
-    if os.environ.get("MAKE_FULL") == "1" or branch == "main" or branch.startswith("release/"):
-        return list(units), f"full (branch {branch or '?'})"
+    if full_lane(root):
+        return list(units), f"full (branch {current_branch(root) or '?'})"
     base = os.environ.get("MAKE_BASE", "origin/main")
     changed = changed_paths(root, base)
     if changed is None:
@@ -204,6 +265,7 @@ def run(target: str, explicit: list[str]) -> int:
     print(f"gate: {target}, mode: {mode}")
     skip = {s for s in os.environ.get("MAKE_SKIP", "").split(",") if s}
     use_cache = os.environ.get("MAKE_NO_CACHE") != "1"
+    read_cache = use_cache and not full_lane(root)
     if not units:
         print("gate: no affected units; nothing to run")
         return 0
@@ -227,10 +289,13 @@ def run(target: str, explicit: list[str]) -> int:
                     key = unit_key(root, unit, reg["toolchain"])
             except GateError as exc:
                 print(f"pass-cache bypass: {name} ({exc})")
-            if key and any(marker_ok(marker(root, unit, key, t), key) for t in satisfying_targets(unit, target)):
+            if key and not read_cache:
+                print(f"pass-cache ignored: full mode runs {name} ({key[:12]})")
+            elif key and any(marker_ok(root, marker(root, unit, key, t), key)
+                             for t in satisfying_targets(unit, target)):
                 print(f"pass-cache hit: {name} ({key[:12]})")
                 continue
-            if key:
+            elif key:
                 print(f"pass-cache miss: {name} ({key[:12]})")
         missing = [c for c in unit.get("requires", []) if shutil.which(c) is None]
         if missing:

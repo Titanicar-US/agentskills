@@ -7,7 +7,8 @@
 #
 # Knobs: MAKE_FULL=1 (all units), MAKE_BASE=<ref> (default origin/main),
 # MAKE_NO_CACHE=1 (ignore pass markers), MAKE_SKIP=<unit,...> (explicit skip).
-# main and release/* always select every unit. See scripts/make/gate.py.
+# main, release/* and MAKE_FULL (1/true/yes/on) run every unit and never read
+# pass markers. The pass-cache key and fail-closed rules: scripts/make/README.md.
 
 PYTHON ?= python3
 GATE := PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/make/gate.py
